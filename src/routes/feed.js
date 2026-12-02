@@ -17,6 +17,8 @@ const isMember = (u) => hasPerm(u, 'group') || hasPerm(u, 'create_post') || hasP
 const audience = (u) => (isMember(u) ? 'all' : 'public');
 const visFilter = (u) => (isMember(u) ? {} : { visibility: { $ne: 'members' } });
 const vis = (v) => (v === 'members' ? 'members' : 'public');
+// Leader / content team can moderate comments
+const canModerate = (u) => u?.role === 'admin' || hasPerm(u, 'create_post') || hasPerm(u, 'view_reports');
 
 // ---- Signed-in users only: posts / stories / admin profile ----
 router.get('/posts', requireAuth, async (req, res) => {
@@ -35,7 +37,14 @@ router.get('/posts', requireAuth, async (req, res) => {
     const mine = await Post.find({ _id: { $in: items.map((i) => i._id) }, likes: req.user.id }).select('_id').lean();
     liked = new Set(mine.map((m) => String(m._id)));
   }
-  res.json(items.map((p) => ({ ...p, liked: liked.has(String(p._id)), commentCount: (p.comments || []).length, comments: (p.comments || []).slice(-2) })));
+  const mod = canModerate(req.user);
+  res.json(items.map((p) => {
+    const visibleComments = (p.comments || []).filter((c) => mod || !c.hidden || String(c.user) === req.user.id);
+    return {
+      ...p, liked: liked.has(String(p._id)), commentCount: visibleComments.length,
+      comments: visibleComments.filter((c) => !c.parent).slice(-2).map(({ likes, ...c }) => ({ ...c, likeCount: (likes || []).length })),
+    };
+  }));
 });
 
 router.get('/stories', requireAuth, async (req, res) => {
@@ -54,16 +63,35 @@ router.get('/admin-profile', requireAuth, async (_req, res) => {
   if (!p) {
     const a = await User.findOne({ role: 'admin', username: { $nin: cfg.hiddenUsernames } }).sort({ createdAt: 1 }).select('name username photoUrl profile').lean();
     p = a || null;
-    if (p) await cache.set('adminProfile', p, 60);
+    if (p) {
+      // Public stats for the profile header
+      const [posts, people, likes] = await Promise.all([
+        Post.countDocuments({ author: a._id }),
+        User.countDocuments({ deletedAt: null, status: 'active', username: { $nin: cfg.hiddenUsernames } }),
+        Post.aggregate([{ $match: { author: a._id } }, { $group: { _id: null, n: { $sum: '$likeCount' } } }]),
+      ]);
+      p.stats = { posts, people, likes: likes[0]?.n || 0 };
+      await cache.set('adminProfile', p, 60);
+    }
   }
   res.json(p);
 });
 
 router.get('/posts/:id/comments', requireAuth, async (req, res) => {
   if (!validId(req.params.id)) return res.status(400).json({ error: 'Invalid post ID' });
-  const p = await Post.findOne({ _id: req.params.id, ...visFilter(req.user) }).select('comments').lean();
+  const p = await Post.findOne({ _id: req.params.id, ...visFilter(req.user) }).select('comments commentsOff').lean();
   if (!p) return res.status(404).json({ error: 'Post not found' });
-  res.json((p.comments || []).slice(-200));
+  const mod = canModerate(req.user);
+  const me = req.user.id;
+  const photos = Object.fromEntries((await User.find({ _id: { $in: [...new Set((p.comments || []).map((c) => String(c.user)))] } }).select('photoUrl').lean()).map((u) => [String(u._id), u.photoUrl]));
+  const list = (p.comments || [])
+    .filter((c) => mod || !c.hidden || String(c.user) === me)
+    .slice(-300)
+    .map(({ likes, ...c }) => ({
+      ...c, photoUrl: photos[String(c.user)], likeCount: (likes || []).length,
+      liked: (likes || []).some((l) => String(l) === me), mine: String(c.user) === me,
+    }));
+  res.json({ comments: list, commentsOff: p.commentsOff === true, canModerate: mod });
 });
 
 // ---- Logged-in interactions (atomic, race-condition free) ----
@@ -92,14 +120,74 @@ router.post('/posts/:id/comments', requireAuth, interactionLimiter, requirePerm(
   if (!validId(req.params.id)) return res.status(400).json({ error: 'Invalid post ID' });
   const text = String(req.body.text || '').trim().slice(0, 500);
   if (!text) return res.status(400).json({ error: 'Empty comment' });
+  const parent = req.body.parentId && validId(req.body.parentId) ? req.body.parentId : undefined;
+  const post = await Post.findOne({ _id: req.params.id, ...visFilter(req.user) }).select('commentsOff comments._id').lean();
+  if (!post) return res.status(404).json({ error: 'Post not found' });
+  if (post.commentsOff && !canModerate(req.user)) return res.status(403).json({ error: 'Comments are turned off for this post' });
+  if (parent && !post.comments.some((c) => String(c._id) === parent)) return res.status(400).json({ error: 'Comment not found' });
   const updated = await Post.findOneAndUpdate(
-    { _id: req.params.id, ...visFilter(req.user) },
-    { $push: { comments: { user: req.user.id, name: req.user.name, text } } },
+    { _id: req.params.id },
+    { $push: { comments: { user: req.user.id, name: req.user.name, text, parent } } },
     { new: true, projection: { comments: { $slice: -1 } } }
   );
   if (!updated) return res.status(404).json({ error: 'Post not found' });
   await cache.delPrefix('feed:');
-  res.status(201).json({ ok: true, comment: updated.comments[0] });
+  const c = updated.comments[0].toObject();
+  delete c.likes;
+  res.status(201).json({ ok: true, comment: { ...c, photoUrl: req.user.photoUrl, likeCount: 0, liked: false, mine: true } });
+});
+
+const findComment = async (req, res) => {
+  if (!validId(req.params.id) || !validId(req.params.cid)) { res.status(400).json({ error: 'Invalid ID' }); return null; }
+  const p = await Post.findOne({ _id: req.params.id, ...visFilter(req.user), 'comments._id': req.params.cid }).select('comments.$').lean();
+  if (!p) { res.status(404).json({ error: 'Comment not found' }); return null; }
+  return p.comments[0];
+};
+
+// Delete: own comment, or any comment for moderators (replies to it go too)
+router.delete('/posts/:id/comments/:cid', requireAuth, async (req, res) => {
+  const c = await findComment(req, res);
+  if (!c) return;
+  if (String(c.user) !== req.user.id && !canModerate(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  await Post.updateOne({ _id: req.params.id }, { $pull: { comments: { $or: [{ _id: c._id }, { parent: c._id }] } } });
+  await cache.delPrefix('feed:');
+  res.json({ ok: true });
+});
+
+// Hide / unhide (moderators). Hidden comments stay visible to their author only.
+router.patch('/posts/:id/comments/:cid', requireAuth, async (req, res) => {
+  if (!canModerate(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  const c = await findComment(req, res);
+  if (!c) return;
+  await Post.updateOne({ _id: req.params.id, 'comments._id': c._id }, { $set: { 'comments.$.hidden': req.body.hidden === true } });
+  await cache.delPrefix('feed:');
+  res.json({ ok: true, hidden: req.body.hidden === true });
+});
+
+// Like / unlike a comment
+router.post('/posts/:id/comments/:cid/like', requireAuth, interactionLimiter, async (req, res) => {
+  const c = await findComment(req, res);
+  if (!c) return;
+  const liked = (c.likes || []).some((l) => String(l) === req.user.id);
+  await Post.updateOne({ _id: req.params.id, 'comments._id': c._id }, liked ? { $pull: { 'comments.$.likes': req.user.id } } : { $addToSet: { 'comments.$.likes': req.user.id } });
+  res.json({ liked: !liked, likeCount: (c.likes || []).length + (liked ? -1 : 1) });
+});
+
+// Turn comments on/off for a post (moderators)
+router.patch('/posts/:id/comments', requireAuth, async (req, res) => {
+  if (!canModerate(req.user)) return res.status(403).json({ error: 'Not allowed' });
+  if (!validId(req.params.id)) return res.status(400).json({ error: 'Invalid post ID' });
+  await Post.updateOne({ _id: req.params.id }, { commentsOff: req.body.off === true });
+  await cache.delPrefix('feed:');
+  res.json({ ok: true, commentsOff: req.body.off === true });
+});
+
+// Who liked a post
+router.get('/posts/:id/likes', requireAuth, async (req, res) => {
+  if (!validId(req.params.id)) return res.status(400).json({ error: 'Invalid post ID' });
+  const p = await Post.findOne({ _id: req.params.id, ...visFilter(req.user) }).select('likes').populate('likes', 'name photoUrl city role').lean();
+  if (!p) return res.status(404).json({ error: 'Post not found' });
+  res.json((p.likes || []).filter(Boolean).reverse().slice(0, 500));
 });
 
 // ---- ADMIN / PERMITTED ROLES ----

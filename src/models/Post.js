@@ -7,9 +7,13 @@ const postSchema = new Schema({
   visibility: { type: String, enum: ['public', 'members'], default: 'public' },
   likes: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   likeCount: { type: Number, default: 0 },
+  commentsOff: { type: Boolean, default: false },
   comments: [{
     user: { type: Schema.Types.ObjectId, ref: 'User' },
     name: String, text: { type: String, maxlength: 500 }, at: { type: Date, default: Date.now },
+    parent: { type: Schema.Types.ObjectId }, // reply to another comment
+    hidden: { type: Boolean, default: false }, // hidden by moderator: only author + moderators see it
+    likes: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   }],
 }, { timestamps: true });
 postSchema.index({ visibility: 1, createdAt: -1 });

@@ -290,3 +290,35 @@ test('8. Notifications: post + broadcast reach users, seen resets unread; admin 
   assert.equal((await req('/api/admin/broadcast', { method: 'POST', token: user, body: { title: 'x' } })).status, 403);
   assert.equal((await req('/api/chat/group', { method: 'DELETE', token: admin })).status, 200);
 });
+
+test('9. Comments: reply, like, hide, delete, turn off; likers list', async () => {
+  const admin = (await req('/api/auth/login', { method: 'POST', body: { identifier: 'umeshsoni', password: process.env.MASTER_UMESH_PASS } })).data.accessToken;
+  const a = (await req('/api/auth/register', { method: 'POST', body: { name: 'Commenter A', username: 'cmt_a', phone: '9876500011', password: 'Password@123', consent: 'true' } })).data.accessToken;
+  const b = (await req('/api/auth/register', { method: 'POST', body: { name: 'Commenter B', username: 'cmt_b', phone: '9876500012', password: 'Password@123', consent: 'true' } })).data.accessToken;
+  const post = (await req('/api/posts', { method: 'POST', token: admin, body: { caption: 'Comment test post' } })).data;
+  const c1 = (await req(`/api/posts/${post._id}/comments`, { method: 'POST', token: a, body: { text: 'First!' } })).data.comment;
+  const r1 = await req(`/api/posts/${post._id}/comments`, { method: 'POST', token: admin, body: { text: 'Thanks', parentId: c1._id } });
+  assert.equal(r1.status, 201);
+  assert.equal(r1.data.comment.parent, c1._id);
+  const lk = await req(`/api/posts/${post._id}/comments/${c1._id}/like`, { method: 'POST', token: b });
+  assert.equal(lk.data.likeCount, 1);
+  // B cannot delete or hide A's comment
+  assert.equal((await req(`/api/posts/${post._id}/comments/${c1._id}`, { method: 'DELETE', token: b })).status, 403);
+  assert.equal((await req(`/api/posts/${post._id}/comments/${c1._id}`, { method: 'PATCH', token: b, body: { hidden: true } })).status, 403);
+  // Admin hides it: B no longer sees it, A (author) still does
+  await req(`/api/posts/${post._id}/comments/${c1._id}`, { method: 'PATCH', token: admin, body: { hidden: true } });
+  assert.ok(!(await req(`/api/posts/${post._id}/comments`, { token: b })).data.comments.some((c) => c._id === c1._id));
+  assert.ok((await req(`/api/posts/${post._id}/comments`, { token: a })).data.comments.some((c) => c._id === c1._id));
+  // Author deletes own comment -> its reply goes too
+  assert.equal((await req(`/api/posts/${post._id}/comments/${c1._id}`, { method: 'DELETE', token: a })).status, 200);
+  assert.equal((await req(`/api/posts/${post._id}/comments`, { token: admin })).data.comments.length, 0);
+  // Comments off blocks new comments from users
+  await req(`/api/posts/${post._id}/comments`, { method: 'PATCH', token: admin, body: { off: true } });
+  assert.equal((await req(`/api/posts/${post._id}/comments`, { method: 'POST', token: b, body: { text: 'hi' } })).status, 403);
+  // Likers list
+  await req(`/api/posts/${post._id}/like`, { method: 'POST', token: a });
+  const likers = await req(`/api/posts/${post._id}/likes`, { token: b });
+  assert.equal(likers.data[0].name, 'Commenter A');
+  const prof = await req('/api/admin-profile', { token: b });
+  assert.ok(prof.data.stats.posts >= 1);
+});
