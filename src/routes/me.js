@@ -3,6 +3,10 @@ const User = require('../models/User');
 const Post = require('../models/Post');
 const Message = require('../models/Message');
 const cfg = require('../config');
+const bcrypt = require('bcryptjs');
+const cache = require('../services/cache');
+const upload = require('../middleware/upload');
+const { uploadLimiter, authLimiter } = require('../middleware/security');
 const { requireAuth, invalidateUser } = require('../middleware/auth');
 
 // Public legal info (Privacy Policy / ToS / Grievance Officer)
@@ -16,14 +20,60 @@ router.get('/legal', (_req, res) => res.json({
 
 router.get('/me', requireAuth, async (req, res) => res.json((await User.findById(req.user.id)).toSafe()));
 
-// E2EE: register the device public key
-router.put('/me/public-key', requireAuth, async (req, res) => {
-  if (typeof req.body.publicKey !== 'string' || req.body.publicKey.length > 200) return res.status(400).json({ error: 'Bad key' });
-  await User.updateOne({ _id: req.user.id }, { publicKey: req.body.publicKey });
+// Edit own profile
+router.put('/me', requireAuth, async (req, res) => {
+  const set = {}, unset = {};
+  const b = req.body || {};
+  if (b.name !== undefined) {
+    const name = String(b.name).trim();
+    if (name.length < 2 || name.length > 80) return res.status(400).json({ error: 'Name must be 2-80 characters' });
+    set.name = name;
+  }
+  if (b.email !== undefined) {
+    const email = String(b.email).trim().toLowerCase();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Valid email required' });
+    if (email) {
+      if (await User.exists({ email, _id: { $ne: req.user.id } })) return res.status(409).json({ error: 'Email already in use' });
+      set.email = email;
+    } else unset.email = 1;
+  }
+  if (b.phone !== undefined) {
+    const phone = String(b.phone).trim();
+    if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Enter a valid 10-digit mobile number' });
+    if (await User.exists({ phone, _id: { $ne: req.user.id } })) return res.status(409).json({ error: 'Mobile number already in use' });
+    set.phone = phone;
+  }
+  if (b.city !== undefined) set.city = String(b.city).trim().slice(0, 80);
+  if (b.lang === 'en' || b.lang === 'hi') set.lang = b.lang;
+  const u = await User.findByIdAndUpdate(req.user.id, { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) }, { new: true });
+  await invalidateUser(req.user.id);
+  await Promise.all([cache.delPrefix('group:info'), cache.delPrefix('adminProfile')]);
+  res.json(u.toSafe());
+});
+
+// Profile photo
+router.post('/me/photo', requireAuth, uploadLimiter, upload.single('photo'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Photo required' });
+  const [m] = await upload.processFiles([req.file]);
+  if (m.type !== 'image') return res.status(400).json({ error: 'Please choose an image' });
+  const u = await User.findByIdAndUpdate(req.user.id, { photoUrl: m.url }, { new: true });
+  await invalidateUser(req.user.id);
+  await Promise.all([cache.delPrefix('group:info'), cache.delPrefix('adminProfile'), cache.delPrefix('feed:'), cache.delPrefix('stories')]);
+  res.json(u.toSafe());
+});
+
+// Change password
+router.put('/me/password', requireAuth, authLimiter, async (req, res) => {
+  const current = String(req.body.current || ''), next = String(req.body.next || '');
+  if (next.length < 8 || next.length > 128) return res.status(400).json({ error: 'New password must be at least 8 characters' });
+  const u = await User.findById(req.user.id).select('+passwordHash');
+  if (!u?.passwordHash || !(await bcrypt.compare(current, u.passwordHash))) return res.status(400).json({ error: 'Current password is incorrect' });
+  u.passwordHash = await bcrypt.hash(next, 11);
+  await u.save();
   res.json({ ok: true });
 });
 
-// User asks admin to unlock chat/group
+// User asks admin to join the community group
 router.post('/me/request-access', requireAuth, async (req, res) => {
   await User.updateOne({ _id: req.user.id }, { accessRequested: true });
   req.app.get('io')?.to('admin').emit('access:requested', { userId: req.user.id, name: req.user.name });
@@ -33,9 +83,9 @@ router.post('/me/request-access', requireAuth, async (req, res) => {
 // DPDP: right to access (data portability)
 router.get('/me/export', requireAuth, async (req, res) => {
   const [user, msgs] = await Promise.all([
-    User.findById(req.user.id), Message.find({ $or: [{ from: req.user.id }, { to: req.user.id }] }).limit(5000).lean(),
+    User.findById(req.user.id), Message.find({ from: req.user.id }).select('type text media createdAt').limit(5000).lean(),
   ]);
-  res.json({ exportedAt: new Date(), profile: user.toSafe(), encryptedMessages: msgs });
+  res.json({ exportedAt: new Date(), profile: user.toSafe(), groupMessages: msgs });
 });
 
 // DPDP: withdraw consent
@@ -48,11 +98,12 @@ router.post('/me/withdraw-consent', requireAuth, async (req, res) => {
 router.delete('/me', requireAuth, async (req, res) => {
   if (req.user.role === 'admin') return res.status(400).json({ error: 'Admin account cannot self-delete' });
   await Promise.all([
-    Message.deleteMany({ $or: [{ from: req.user.id }, { to: req.user.id }] }),
+    Message.deleteMany({ from: req.user.id }),
     Post.updateMany({}, { $pull: { likes: req.user.id, comments: { user: req.user.id } } }),
     User.deleteOne({ _id: req.user.id }),
   ]);
   await invalidateUser(req.user.id);
+  await cache.delPrefix('group:info');
   req.app.get('io')?.in(`user:${req.user.id}`).disconnectSockets(true);
   res.json({ ok: true, erased: true });
 });

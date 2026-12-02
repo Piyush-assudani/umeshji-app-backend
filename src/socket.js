@@ -1,10 +1,14 @@
 const { Server } = require('socket.io');
 const { createAdapter } = require('@socket.io/redis-adapter');
 const { createRedis } = require('./config/redis');
+const mongoose = require('mongoose');
+const cfg = require('./config');
 const Message = require('./models/Message');
-const User = require('./models/User');
 const { verifyAccess } = require('./utils/tokens');
 const { loadUser, hasPerm } = require('./middleware/auth');
+
+const TYPES = ['text', 'image', 'video', 'audio', 'document'];
+const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : undefined);
 
 module.exports = function attach(server) {
   const io = new Server(server, {
@@ -42,37 +46,41 @@ module.exports = function attach(server) {
 
     const fresh = async () => { const f = await loadUser(u.id); return f && f.status === 'active' ? f : null; };
 
-    socket.on('dm:send', async ({ to, ciphertext, nonce }, ack) => {
-      try {
-        if (!allow(socket)) return ack?.({ error: 'rate_limited' });
-        const me = await fresh();
-        if (!me || !hasPerm(me, 'chat')) return ack?.({ error: 'locked' });
-        if (typeof ciphertext !== 'string' || typeof nonce !== 'string') return ack?.({ error: 'bad_payload' });
-        let peer = to;
-        if (me.role !== 'admin') peer = (await User.findOne({ role: 'admin' }).sort({ createdAt: 1 }).select('_id'))?.id;
-        const target = await User.findById(peer).select('role permissions status');
-        if (!target || (me.role === 'admin' && !target.permissions?.chat)) return ack?.({ error: 'peer_locked' });
-        const m = await Message.create({ from: me.id, to: peer, ciphertext, nonce });
-        const out = m.toObject();
-        io.to(`user:${peer}`).to(`user:${me.id}`).emit('dm:new', out);
-        ack?.({ ok: true, id: m.id });
-      } catch (_) { ack?.({ error: 'server' }); }
-    });
-
-    socket.on('group:send', async ({ ciphertext, nonce }, ack) => {
+    socket.on('group:send', async (p = {}, ack) => {
       try {
         if (!allow(socket)) return ack?.({ error: 'rate_limited' });
         const me = await fresh();
         if (!me || !hasPerm(me, 'group')) return ack?.({ error: 'locked' });
-        if (typeof ciphertext !== 'string' || typeof nonce !== 'string') return ack?.({ error: 'bad_payload' });
-        const m = await Message.create({ from: me.id, isGroup: true, ciphertext, nonce });
-        io.to('group').emit('group:new', { ...m.toObject(), from: { _id: me.id, name: me.name } });
+        const type = TYPES.includes(p.type) ? p.type : 'text';
+        const text = str(p.text, 4000)?.trim();
+        let media;
+        if (type !== 'text') {
+          const url = str(p.media?.url, 500);
+          // Only accept attachments that were uploaded to this server
+          if (!url || !url.startsWith(`${cfg.baseUrl}/uploads/`)) return ack?.({ error: 'bad_media' });
+          media = {
+            url,
+            thumb: str(p.media.thumb, 500)?.startsWith(`${cfg.baseUrl}/uploads/`) ? p.media.thumb : undefined,
+            name: str(p.media.name, 120), mime: str(p.media.mime, 100), size: Number(p.media.size) || undefined,
+          };
+        } else if (!text) return ack?.({ error: 'empty' });
+
+        let replyTo;
+        if (p.replyTo && mongoose.Types.ObjectId.isValid(p.replyTo)) {
+          const r = await Message.findById(p.replyTo).select('type text from deletedAt').populate('from', 'name').lean();
+          if (r && !r.deletedAt) replyTo = { id: r._id, name: r.from?.name, type: r.type, text: (r.text || '').slice(0, 200) };
+        }
+        const m = await Message.create({ from: me.id, type, text, media, replyTo, clientId: str(p.clientId, 64) });
+        const out = { ...m.toObject(), from: { _id: me.id, name: me.name, photoUrl: me.photoUrl, role: me.role } };
+        delete out.isGroup; delete out.__v;
+        io.to('group').emit('group:new', out);
         ack?.({ ok: true, id: m.id });
       } catch (_) { ack?.({ error: 'server' }); }
     });
 
-    socket.on('typing', ({ to }) => { if (to) io.to(`user:${to}`).emit('typing', { from: u.id }); });
-    socket.on('disconnect', () => {});
+    socket.on('group:typing', () => {
+      if (hasPerm(u, 'group')) socket.to('group').emit('group:typing', { id: u.id, name: u.name });
+    });
   });
   return io;
 };

@@ -7,8 +7,7 @@ const AppSettings = require('../models/AppSettings');
 const cache = require('./cache');
 
 const PERMS = [
-  ['chat', '1-on-1 direct encrypted chat'],
-  ['group', 'Closed community group chat'],
+  ['group', 'Community group chat'],
   ['comment', 'Comment on public posts'],
   ['create_post', 'Create or delete public posts'],
   ['create_story', 'Create or delete 24h stories'],
@@ -19,9 +18,9 @@ const PERMS = [
 
 const ROLES = {
   admin: { desc: 'Super Administrator / Leader', perms: PERMS.map(([k]) => k) },
-  manager: { desc: 'Office Manager', perms: ['chat', 'group', 'comment', 'create_post', 'create_story', 'manage_visits', 'view_reports'] },
-  moderator: { desc: 'Community Moderator', perms: ['chat', 'group', 'comment', 'view_reports'] },
-  member: { desc: 'Approved Community Member', perms: ['chat', 'group', 'comment'] },
+  manager: { desc: 'Office Manager', perms: ['group', 'comment', 'create_post', 'create_story', 'manage_visits', 'view_reports'] },
+  moderator: { desc: 'Community Moderator', perms: ['group', 'comment', 'view_reports'] },
+  member: { desc: 'Approved Community Member', perms: ['group', 'comment'] },
   viewer: { desc: 'Public Viewer', perms: ['comment'] },
 };
 
@@ -84,4 +83,7 @@ async function getRolePermissions(roleName) {
   return perms;
 }
 
-module.exports = { PERMS, ROLES, ensureRbacAndAdmins, getRolePermissions };
+// Roles whose members belong to the community group
+const GROUP_ROLES = Object.entries(ROLES).filter(([, r]) => r.perms.includes('group')).map(([n]) => n);
+
+module.exports = { GROUP_ROLES, PERMS, ROLES, ensureRbacAndAdmins, getRolePermissions };

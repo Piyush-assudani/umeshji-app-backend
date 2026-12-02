@@ -16,6 +16,8 @@ module.exports = {
   googleClientId: process.env.GOOGLE_CLIENT_ID || '',
   corsOrigins: (process.env.CORS_ORIGINS || '*').split(','),
   baseUrl: process.env.PUBLIC_BASE_URL || 'http://localhost:4000',
+  // Internal/developer accounts that never appear in member lists or counts
+  hiddenUsernames: (process.env.HIDDEN_USERNAMES || 'piyushassudani').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
   policyVersion: process.env.POLICY_VERSION || '1.0',
   grievance: {
     name: process.env.GRIEVANCE_NAME || 'Grievance Officer',

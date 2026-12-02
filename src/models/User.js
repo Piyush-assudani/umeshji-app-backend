@@ -4,6 +4,9 @@ const userSchema = new Schema({
   name: { type: String, required: true, trim: true, maxlength: 80 },
   username: { type: String, unique: true, sparse: true, lowercase: true, trim: true, maxlength: 50 },
   email: { type: String, unique: true, sparse: true, lowercase: true, trim: true, maxlength: 120 },
+  phone: { type: String, unique: true, sparse: true, trim: true, maxlength: 15 },
+  city: { type: String, trim: true, maxlength: 80 },
+  lang: { type: String, enum: ['en', 'hi'], default: 'en' },
   passwordHash: { type: String, select: false },
   photoUrl: String,
   role: { type: String, default: 'viewer', index: true },
@@ -22,9 +25,6 @@ const userSchema = new Schema({
   },
   accessRequested: { type: Boolean, default: false, index: true },
   deviceId: { type: String, index: true },
-  // E2EE: only PUBLIC key is stored server side (X25519, base64)
-  publicKey: String,
-  wrappedGroupKey: String,
   // Admin public profile
   profile: {
     bio: String, position: String, party: String, constituency: String,

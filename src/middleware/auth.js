@@ -18,6 +18,7 @@ async function loadUser(id) {
       rolePerms,
       name: doc.name,
       username: doc.username,
+      photoUrl: doc.photoUrl,
       deviceId: doc.deviceId,
     };
     await cache.set(key, u, 20);

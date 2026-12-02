@@ -10,15 +10,24 @@ const UP = path.join(__dirname, '../../uploads');
 const TMP = path.join(__dirname, '../../tmp');
 const MIMES = { 'image/jpeg': 'image', 'image/png': 'image', 'image/webp': 'image', 'video/mp4': 'video', 'video/quicktime': 'video' };
 
+const tmpStorage = multer.diskStorage({ destination: TMP, filename: (_r, _f, cb) => cb(null, crypto.randomBytes(16).toString('hex')) });
+
 // 1) receive into tmp (never directly into the public folder)
 const upload = multer({
-  storage: multer.diskStorage({ destination: TMP, filename: (_r, _f, cb) => cb(null, crypto.randomBytes(16).toString('hex')) }),
+  storage: tmpStorage,
   limits: { fileSize: 100 * 1024 * 1024, files: 10 },
-  fileFilter: (_r, f, cb) => (MIMES[f.mimetype] ? cb(null, true) : cb(new Error('Unsupported file type'))),
+  fileFilter: (_r, f, cb) => (MIMES[f.mimetype] || f.mimetype === 'application/octet-stream' ? cb(null, true) : cb(new Error('Unsupported file type'))),
 });
 
+async function saveImage(src, id) {
+  const img = sharp(src, { failOn: 'error' }).rotate();
+  await img.clone().resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toFile(path.join(UP, `${id}.webp`));
+  await img.clone().resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true }).webp({ quality: 70 }).toFile(path.join(UP, `${id}_t.webp`));
+  return { url: `${cfg.baseUrl}/uploads/${id}.webp`, thumb: `${cfg.baseUrl}/uploads/${id}_t.webp` };
+}
+
 // 2) server-side processing: verify real type (magic bytes), re-encode images
-//    (auto-rotate, max 1600px, WebP, EXIF/GPS stripped) + 400px thumbnail. Videos are type-checked and stored.
+//    (auto-rotate, max 1600px, WebP, EXIF/GPS stripped) + thumbnail. Videos are type-checked and stored.
 async function processFiles(files = []) {
   const out = [];
   for (const f of files) {
@@ -28,10 +37,7 @@ async function processFiles(files = []) {
       if (!kind) throw Object.assign(new Error('File content does not match an allowed type'), { status: 400 });
       const id = crypto.randomBytes(16).toString('hex');
       if (kind === 'image') {
-        const img = sharp(f.path, { failOn: 'error' }).rotate();
-        await img.clone().resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toFile(path.join(UP, `${id}.webp`));
-        await img.clone().resize({ width: 400, height: 400, fit: 'cover' }).webp({ quality: 70 }).toFile(path.join(UP, `${id}_t.webp`));
-        out.push({ url: `${cfg.baseUrl}/uploads/${id}.webp`, thumb: `${cfg.baseUrl}/uploads/${id}_t.webp`, type: 'image' });
+        out.push({ ...(await saveImage(f.path, id)), type: 'image' });
       } else {
         const ext = real.ext === 'mov' ? 'mov' : 'mp4';
         await fs.copyFile(f.path, path.join(UP, `${id}.${ext}`));
@@ -41,5 +47,44 @@ async function processFiles(files = []) {
   }
   return out;
 }
+
+// ---- Group chat attachments (WhatsApp-style: photos, videos, audio, documents) ----
+// Detected by magic bytes; anything that could execute in a browser (html/svg/js) is never accepted.
+const CHAT_TYPES = {
+  jpg: 'image', png: 'image', webp: 'image', gif: 'image', heic: 'image',
+  mp4: 'video', mov: 'video', webm: 'video', '3gp': 'video', m4v: 'video',
+  mp3: 'audio', m4a: 'audio', aac: 'audio', ogg: 'audio', opus: 'audio', wav: 'audio', amr: 'audio', oga: 'audio',
+  pdf: 'document', docx: 'document', xlsx: 'document', pptx: 'document', doc: 'document', xls: 'document', ppt: 'document',
+  zip: 'document', rtf: 'document', epub: 'document',
+};
+// Types without magic bytes, accepted only by extension and stored as plain download
+const TEXT_EXT = ['txt', 'csv'];
+
+const chatUpload = multer({ storage: tmpStorage, limits: { fileSize: 64 * 1024 * 1024, files: 1 } });
+
+const cleanName = (n) => String(n || 'file').replace(/[^\w.\- ()ऀ-ॿ]/g, '_').slice(0, 120);
+
+async function processChatFile(f) {
+  try {
+    const real = await FileType.fromFile(f.path);
+    const origExt = path.extname(f.originalname || '').slice(1).toLowerCase();
+    let ext = real?.ext;
+    if (ext === 'cfb') ext = ['doc', 'xls', 'ppt'].includes(origExt) ? origExt : null; // legacy Office
+    let kind = ext && CHAT_TYPES[ext];
+    if (!real && TEXT_EXT.includes(origExt)) { ext = origExt; kind = 'document'; }
+    if (!kind) throw Object.assign(new Error('This file type is not supported'), { status: 400 });
+
+    const id = crypto.randomBytes(16).toString('hex');
+    const base = { name: cleanName(f.originalname), size: f.size, mime: real?.mime || 'text/plain' };
+    if (kind === 'image' && ext !== 'gif' && ext !== 'heic') {
+      return { type: 'image', media: { ...base, ...(await saveImage(f.path, id)), mime: 'image/webp' } };
+    }
+    await fs.copyFile(f.path, path.join(UP, `${id}.${ext}`));
+    return { type: kind, media: { ...base, url: `${cfg.baseUrl}/uploads/${id}.${ext}` } };
+  } finally { await fs.unlink(f.path).catch(() => {}); }
+}
+
 module.exports = upload;
 module.exports.processFiles = processFiles;
+module.exports.chatUpload = chatUpload;
+module.exports.processChatFile = processChatFile;

@@ -19,7 +19,10 @@ const respond = async (res, user, code = 200) => res.status(code).json({ user: u
 
 router.post('/register', authLimiter,
   body('name').trim().isLength({ min: 2, max: 80 }).withMessage('Name must be 2-80 characters'),
-  body('username').optional({ checkFalsy: true }).trim().isLength({ min: 3, max: 50 }).matches(/^[a-zA-Z0-9._-]+$/).withMessage('Username can only use letters, numbers, . _ -'),
+  body('username').trim().isLength({ min: 3, max: 30 }).withMessage('Username must be 3-30 characters')
+    .matches(/^[a-zA-Z0-9._]+$/).withMessage('Username can only use letters, numbers, . and _'),
+  body('phone').trim().matches(/^[6-9]\d{9}$/).withMessage('Enter a valid 10-digit mobile number'),
+  body('city').optional({ checkFalsy: true }).trim().isLength({ max: 80 }),
   body('email').optional({ checkFalsy: true }).isEmail().normalizeEmail().withMessage('Valid email required'),
   body('password').isLength({ min: 8, max: 128 }).withMessage('Password must be at least 8 characters'),
   body('consent').equals('true').withMessage('Consent is required (DPDP Act 2023)'),
@@ -28,15 +31,16 @@ router.post('/register', authLimiter,
     const name = String(req.body.name).trim();
     const rawUsername = req.body.username ? String(req.body.username).trim().toLowerCase() : undefined;
     const rawEmail = req.body.email ? String(req.body.email).trim().toLowerCase() : undefined;
-    if (!rawUsername && !rawEmail) {
-      return res.status(400).json({ error: 'Username or email is required' });
-    }
+    const phone = String(req.body.phone).trim();
+    const city = req.body.city ? String(req.body.city).trim().slice(0, 80) : undefined;
+    const lang = req.body.lang === 'hi' ? 'hi' : 'en';
 
-    const dupOr = [];
-    if (rawUsername) dupOr.push({ username: rawUsername });
-    if (rawEmail) dupOr.push({ email: rawEmail });
-    if (await User.findOne({ $or: dupOr })) {
-      return res.status(409).json({ error: 'Account with this username or email already exists' });
+    const taken = await User.findOne({ $or: [
+      { username: rawUsername }, { phone }, ...(rawEmail ? [{ email: rawEmail }] : []),
+    ] }).select('username email phone').lean();
+    if (taken) {
+      const what = taken.username === rawUsername ? 'username' : taken.phone === phone ? 'mobile number' : 'email';
+      return res.status(409).json({ error: `An account with this ${what} already exists` });
     }
 
     const deviceId = String(req.headers['x-device-id'] || '').trim().slice(0, 120) || undefined;
@@ -44,6 +48,9 @@ router.post('/register', authLimiter,
       name,
       username: rawUsername,
       email: rawEmail,
+      phone,
+      city,
+      lang,
       role: 'viewer',
       deviceId,
       consent: consentOf(req),
@@ -64,11 +71,11 @@ router.post('/login', authLimiter,
   async (req, res) => {
     if (!check(req, res)) return;
     const identifier = String(req.body.identifier || req.body.username || req.body.email || '').trim().toLowerCase();
-    if (!identifier) return res.status(400).json({ error: 'Username or email is required' });
+    if (!identifier) return res.status(400).json({ error: 'Username, mobile or email is required' });
 
     const user = await User.findOne({
       deletedAt: null,
-      $or: [{ username: identifier }, { email: identifier }],
+      $or: [{ username: identifier }, { email: identifier }, { phone: identifier }],
     }).select('+passwordHash');
 
     if (!user?.passwordHash || !(await bcrypt.compare(req.body.password, user.passwordHash))) {

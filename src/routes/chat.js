@@ -1,52 +1,61 @@
 const router = require('express').Router();
+const mongoose = require('mongoose');
 const Message = require('../models/Message');
 const User = require('../models/User');
+const cfg = require('../config');
+const cache = require('../services/cache');
+const { GROUP_ROLES } = require('../services/rbac');
 const { requireAuth, requirePerm } = require('../middleware/auth');
+const { uploadLimiter } = require('../middleware/security');
+const { chatUpload, processChatFile } = require('../middleware/upload');
 
-router.use(requireAuth);
+router.use(requireAuth, requirePerm('group'));
 
-// Admin public key + user's wrapped group key (needed to do E2EE)
-router.get('/keys', async (req, res) => {
-  const admin = await User.findOne({ role: 'admin' }).select('_id publicKey name');
-  const me = await User.findById(req.user.id).select('wrappedGroupKey');
-  res.json({ adminId: admin?.id, adminPublicKey: admin?.publicKey, wrappedGroupKey: me?.wrappedGroupKey });
+const SENDER = 'name photoUrl role';
+const visible = { isGroup: true, ciphertext: { $exists: false } }; // skip legacy encrypted rows
+
+const shape = (m) => (m.deletedAt
+  ? { _id: m._id, from: m.from, type: 'text', deleted: true, createdAt: m.createdAt }
+  : m);
+
+// Paginated history (newest first, 40 per page)
+router.get('/group', async (req, res) => {
+  const q = { ...visible };
+  if (req.query.before && !Number.isNaN(Date.parse(req.query.before))) q.createdAt = { $lt: new Date(req.query.before) };
+  const rows = await Message.find(q).sort({ createdAt: -1 }).limit(40)
+    .select('-isGroup -__v').populate('from', SENDER).lean();
+  res.json(rows.map(shape));
 });
 
-// 1-on-1 history. Users: only with admin. Admin: pass ?with=<userId>
-router.get('/direct', requirePerm('chat'), async (req, res) => {
-  let a = req.user.id, b;
-  if (req.user.role === 'admin') b = req.query.with;
-  else b = (await User.findOne({ role: 'admin' }).select('_id'))?.id;
-  if (!b) return res.status(400).json({ error: 'Missing peer' });
-  const q = { isGroup: false, $or: [{ from: a, to: b }, { from: b, to: a }] };
-  if (req.query.before) q.createdAt = { $lt: new Date(req.query.before) };
-  res.json((await Message.find(q).sort({ createdAt: -1 }).limit(50).lean()).reverse());
+// Group header: name + member count + member list
+router.get('/group/info', async (_req, res) => {
+  let info = await cache.get('group:info');
+  if (!info) {
+    const members = await User.find({
+      deletedAt: null, status: 'active', username: { $nin: cfg.hiddenUsernames },
+      $or: [{ 'permissions.group': true }, { role: { $in: GROUP_ROLES } }],
+    }).sort({ role: 1, name: 1 }).limit(1000).select('name photoUrl role city').lean();
+    info = { name: 'Community Group', memberCount: members.length, members };
+    await cache.set('group:info', info, 30);
+  }
+  res.json(info);
 });
 
-// Admin: list conversations
-router.get('/conversations', async (req, res) => {
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
-  const rows = await Message.aggregate([
-    { $match: { isGroup: false } },
-    { $sort: { createdAt: -1 } },
-    { $group: { _id: { $cond: [{ $eq: ['$from', { $toObjectId: req.user.id }] }, '$to', '$from'] }, last: { $first: '$$ROOT' } } },
-    { $limit: 100 },
-    { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'u' } },
-    { $unwind: '$u' },
-    { $project: { _id: 1, name: '$u.name', publicKey: '$u.publicKey', last: 1 } },
-  ]);
-  res.json(rows);
+// Upload one attachment; the client then sends a socket message that references it
+router.post('/upload', uploadLimiter, chatUpload.single('file'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'File required' });
+  res.status(201).json(await processChatFile(req.file));
 });
 
-router.get('/group', requirePerm('group'), async (req, res) => {
-  const q = { isGroup: true };
-  if (req.query.before) q.createdAt = { $lt: new Date(req.query.before) };
-  res.json((await Message.find(q).sort({ createdAt: -1 }).limit(50).populate('from', 'name').lean()).reverse());
-});
-
-router.get('/group/members', requirePerm('group'), async (req, res) => {
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
-  res.json(await User.find({ 'permissions.group': true, deletedAt: null }).select('name publicKey').lean());
+// Delete for everyone: own message, or any message for admins
+router.delete('/group/:id', async (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ error: 'Invalid message ID' });
+  const q = { _id: req.params.id, isGroup: true };
+  if (req.user.role !== 'admin') q.from = req.user.id;
+  const m = await Message.findOneAndUpdate(q, { $set: { deletedAt: new Date() }, $unset: { text: 1, media: 1 } }, { new: true });
+  if (!m) return res.status(404).json({ error: 'Message not found' });
+  req.app.get('io')?.to('group').emit('group:deleted', { id: m.id });
+  res.json({ ok: true });
 });
 
 module.exports = router;

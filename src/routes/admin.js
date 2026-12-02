@@ -14,17 +14,18 @@ const ErrorLog = require('../models/ErrorLog');
 const Post = require('../models/Post');
 const Story = require('../models/Story');
 const cache = require('../services/cache');
-const { ROLES } = require('../services/rbac');
-const { requireAuth, requireAdmin, requirePerm, invalidateUser } = require('../middleware/auth');
+const cfg = require('../config');
+const { ROLES, GROUP_ROLES } = require('../services/rbac');
+const { requireAuth, requireAdmin, requirePerm, invalidateUser, loadUser, hasPerm } = require('../middleware/auth');
 const { idempotency } = require('../middleware/security');
 
 router.use(requireAuth);
 
-const permKeys = ['chat', 'group', 'comment', 'create_post', 'create_story', 'manage_users', 'manage_visits', 'view_reports'];
+const permKeys = ['group', 'comment', 'create_post', 'create_story', 'manage_users', 'manage_visits', 'view_reports'];
 
 // ---- User management ----
 router.get('/users', requirePerm('manage_users'), async (req, res) => {
-  const q = { deletedAt: null };
+  const q = { deletedAt: null, username: { $nin: cfg.hiddenUsernames } };
   if (req.query.role) q.role = String(req.query.role);
   if (req.query.status) q.status = String(req.query.status);
   if (req.query.requested === 'true') q.accessRequested = true;
@@ -35,7 +36,7 @@ router.get('/users', requirePerm('manage_users'), async (req, res) => {
   const page = Math.max(+req.query.page || 1, 1);
   const users = await User.find(q).sort({ accessRequested: -1, createdAt: -1 })
     .skip((page - 1) * 30).limit(30)
-    .select('name username email photoUrl role status permissions accessRequested publicKey deviceId createdAt')
+    .select('name username email phone city photoUrl role status permissions accessRequested deviceId createdAt')
     .lean();
   res.json(users);
 });
@@ -80,16 +81,16 @@ router.post('/users', requireAdmin, idempotency, async (req, res) => {
 router.patch('/users/:id', requirePerm('manage_users'), async (req, res) => {
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(400).json({ error: 'Invalid user ID' });
   const set = {};
-  const { status, role, permissions, wrappedGroupKey } = req.body;
+  const { status, role, permissions } = req.body;
   if (status && ['active', 'blocked', 'banned'].includes(status)) set.status = status;
   if (role && typeof role === 'string') set.role = role.trim().toLowerCase();
   for (const k of permKeys) {
     if (permissions && typeof permissions[k] === 'boolean') set[`permissions.${k}`] = permissions[k];
   }
-  if (permissions && (permissions.chat !== undefined || permissions.group !== undefined)) set.accessRequested = false;
-  if (typeof wrappedGroupKey === 'string') set.wrappedGroupKey = wrappedGroupKey;
+  if (permissions?.group !== undefined || set.role) set.accessRequested = false;
 
-  const u = await User.findOneAndUpdate({ _id: req.params.id, deletedAt: null }, { $set: set }, { new: true });
+  if (set.role && !ROLES[set.role]) return res.status(400).json({ error: 'Unknown role' });
+  const u = await User.findOneAndUpdate({ _id: req.params.id, deletedAt: null, username: { $nin: cfg.hiddenUsernames } }, { $set: set }, { new: true });
   if (!u) return res.status(404).json({ error: 'User not found' });
   await invalidateUser(u.id);
   await AuditLog.create({ actor: req.user.id, action: 'user.update', target: u.id, meta: set });
@@ -97,8 +98,13 @@ router.patch('/users/:id', requirePerm('manage_users'), async (req, res) => {
   const io = req.app.get('io');
   if (io) {
     if (u.status !== 'active') io.in(`user:${u.id}`).disconnectSockets(true);
-    else io.to(`user:${u.id}`).emit('permissions:update', { permissions: u.permissions, role: u.role, wrappedGroupKey: u.wrappedGroupKey });
+    else {
+      const inGroup = hasPerm(await loadUser(u.id), 'group');
+      if (inGroup) io.in(`user:${u.id}`).socketsJoin('group'); else io.in(`user:${u.id}`).socketsLeave('group');
+      io.to(`user:${u.id}`).emit('permissions:update', { permissions: u.permissions, role: u.role });
+    }
   }
+  await cache.delPrefix('group:info');
   res.json(u.toSafe());
 });
 
@@ -210,14 +216,17 @@ router.delete('/visits/:id', requirePerm('manage_visits'), async (req, res) => {
 });
 
 router.get('/stats', requirePerm('manage_users'), async (_req, res) => {
-  const [users, pending, visits, followUps, blockedDevices] = await Promise.all([
-    User.countDocuments({ deletedAt: null }),
-    User.countDocuments({ accessRequested: true }),
+  const visibleUsers = { deletedAt: null, username: { $nin: cfg.hiddenUsernames } };
+  const [users, pending, visits, followUps, blockedDevices, members, posts] = await Promise.all([
+    User.countDocuments(visibleUsers),
+    User.countDocuments({ ...visibleUsers, accessRequested: true }),
     Visit.countDocuments(),
     Visit.countDocuments({ followUpStatus: { $in: ['pending', 'in_progress'] } }),
     BlockedDevice.countDocuments(),
+    User.countDocuments({ ...visibleUsers, $or: [{ 'permissions.group': true }, { role: { $in: GROUP_ROLES } }] }),
+    Post.countDocuments(),
   ]);
-  res.json({ users, pendingRequests: pending, visits, openFollowUps: followUps, blockedDevices });
+  res.json({ users, pendingRequests: pending, visits, openFollowUps: followUps, blockedDevices, members, posts });
 });
 
 module.exports = router;

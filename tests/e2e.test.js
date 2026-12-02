@@ -160,7 +160,7 @@ test('5. Concurrency Stress: 50 parallel unique users liking same post => exact 
     assert.equal(r.data.liked, true);
   }
 
-  const feed = await req('/api/posts?limit=10');
+  const feed = await req('/api/posts?limit=10', { token: tokens[0] });
   const found = feed.data.find((p) => p._id === postId);
   assert.equal(found.likeCount, 30);
 });
@@ -193,7 +193,7 @@ test('6. RBAC, Device Blocking, Signup Notification Toggle & DPDP Erasure', asyn
   const uReg = await req('/api/auth/register', {
     method: 'POST',
     headers: { 'x-device-id': devId },
-    body: { name: 'QA User', username: `qauser_${Date.now()}`, password: 'Password@123', consent: 'true' },
+    body: { name: 'QA User', username: `qauser_${Date.now()}`, phone: '9876500001', password: 'Password@123', consent: 'true' },
   });
   assert.equal(uReg.status, 201);
 
@@ -212,4 +212,57 @@ test('6. RBAC, Device Blocking, Signup Notification Toggle & DPDP Erasure', asyn
   const erased = await req('/api/me', { method: 'DELETE', token: uReg.data.accessToken });
   assert.equal(erased.status, 200);
   assert.equal(erased.data.erased, true);
+});
+
+test('7. Signup form, members-only visibility, hidden accounts and group chat', async () => {
+  const admin = (await req('/api/auth/login', { method: 'POST', body: { identifier: 'umeshsoni', password: process.env.MASTER_UMESH_PASS } })).data.accessToken;
+
+  // Signup validation: mobile required
+  const bad = await req('/api/auth/register', { method: 'POST', body: { name: 'No Phone', username: 'nophone_1', password: 'Password@123', consent: 'true' } });
+  assert.equal(bad.status, 400);
+
+  const reg = await req('/api/auth/register', { method: 'POST', body: { name: 'Ravi Kumar', username: 'ravi_k', phone: '9876500002', city: 'Jaipur', password: 'Password@123', consent: 'true' } });
+  assert.equal(reg.status, 201);
+  assert.equal(reg.data.user.city, 'Jaipur');
+  const user = reg.data.accessToken;
+
+  // Login with mobile number works
+  const byPhone = await req('/api/auth/login', { method: 'POST', body: { identifier: '9876500002', password: 'Password@123' } });
+  assert.equal(byPhone.status, 200);
+
+  // Feed needs sign-in
+  assert.equal((await req('/api/posts')).status, 401);
+
+  // Members-only post hidden from a plain viewer, visible to admin
+  const priv = await req('/api/posts', { method: 'POST', token: admin, body: { caption: 'Members only update', visibility: 'members' } });
+  assert.equal(priv.status, 201);
+  assert.equal(priv.data.visibility, 'members');
+  const vFeed = await req('/api/posts?limit=30', { token: user });
+  assert.ok(!vFeed.data.some((p) => p._id === priv.data._id));
+  const aFeed = await req('/api/posts?limit=30', { token: admin });
+  assert.ok(aFeed.data.some((p) => p._id === priv.data._id));
+
+  // Hidden developer account never listed
+  const list = await req('/api/admin/users?q=piyush', { token: admin });
+  assert.equal(list.status, 200);
+  assert.equal(list.data.length, 0);
+
+  // Group chat: locked for viewer, open after approval
+  assert.equal((await req('/api/chat/group', { token: user })).status, 403);
+  assert.equal((await req('/api/chat/direct', { token: admin })).status, 404);
+  const ok = await req(`/api/admin/users/${reg.data.user._id}`, { method: 'PATCH', token: admin, body: { permissions: { group: true } } });
+  assert.equal(ok.status, 200);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await req('/api/chat/group', { token: user })).status, 200);
+  const info = await req('/api/chat/group/info', { token: user });
+  assert.ok(info.data.members.every((m) => m.name !== 'Piyush Assudani'));
+  const vFeed2 = await req('/api/posts?limit=30', { token: user });
+  assert.ok(vFeed2.data.some((p) => p._id === priv.data._id));
+
+  // Profile edit + password change
+  const ed = await req('/api/me', { method: 'PUT', token: user, body: { name: 'Ravi K', city: 'Ajmer', lang: 'hi' } });
+  assert.equal(ed.status, 200);
+  assert.equal(ed.data.lang, 'hi');
+  const pw = await req('/api/me/password', { method: 'PUT', token: user, body: { current: 'wrong', next: 'NewPassword@1' } });
+  assert.equal(pw.status, 400);
 });
