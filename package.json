@@ -13,7 +13,9 @@
     "load:http": "k6 run loadtest/k6-http.js",
     "load:ws": "k6 run loadtest/k6-ws.js"
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
     "@socket.io/redis-adapter": "^8.3.0",
     "bcryptjs": "^2.4.3",
@@ -36,6 +38,7 @@
     "socket.io": "^4.7.5"
   },
   "devDependencies": {
-    "mongodb-memory-server": "^10.0.0"
+    "mongodb-memory-server": "^10.0.0",
+    "socket.io-client": "^4.8.4"
   }
 }

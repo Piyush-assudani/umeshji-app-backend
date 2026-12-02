@@ -1,6 +1,8 @@
 process.env.NODE_ENV = 'development';
 process.env.REDIS_URL = '';
 process.env.MONGO_URI = '';
+process.env.MASTER_UMESH_PASS = 'test-umesh-pass-123';
+process.env.MASTER_PIYUSH_PASS = 'test-piyush-pass-123';
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -52,7 +54,7 @@ test('1. Health check returns Umesh Soni app', async () => {
 test('2. Master Admins (umeshsoni & piyushassudani) can log in', async () => {
   const r1 = await req('/api/auth/login', {
     method: 'POST',
-    body: { identifier: 'umeshsoni', password: 'umeshsoni@123' },
+    body: { identifier: 'umeshsoni', password: process.env.MASTER_UMESH_PASS },
   });
   assert.equal(r1.status, 200);
   assert.equal(r1.data.user.role, 'admin');
@@ -60,7 +62,7 @@ test('2. Master Admins (umeshsoni & piyushassudani) can log in', async () => {
 
   const r2 = await req('/api/auth/login', {
     method: 'POST',
-    body: { identifier: 'piyushassudani', password: '9413879444' },
+    body: { identifier: 'piyushassudani', password: process.env.MASTER_PIYUSH_PASS },
   });
   assert.equal(r2.status, 200);
   assert.equal(r2.data.user.role, 'admin');
@@ -81,7 +83,7 @@ test('3. Dictator QA: Reject NoSQLi, invalid IDs, empty comments, unauthenticate
   // Invalid ObjectId on like
   const login = await req('/api/auth/login', {
     method: 'POST',
-    body: { identifier: 'umeshsoni', password: 'umeshsoni@123' },
+    body: { identifier: 'umeshsoni', password: process.env.MASTER_UMESH_PASS },
   });
   const badLike = await req('/api/posts/not-an-id/like', {
     method: 'POST',
@@ -101,7 +103,7 @@ test('3. Dictator QA: Reject NoSQLi, invalid IDs, empty comments, unauthenticate
 test('4. Idempotency Key prevents duplicate posts on double-tap/retry', async () => {
   const login = await req('/api/auth/login', {
     method: 'POST',
-    body: { identifier: 'umeshsoni', password: 'umeshsoni@123' },
+    body: { identifier: 'umeshsoni', password: process.env.MASTER_UMESH_PASS },
   });
   const token = login.data.accessToken;
   const key = 'idem-test-key-001';
@@ -127,7 +129,7 @@ test('4. Idempotency Key prevents duplicate posts on double-tap/retry', async ()
 test('5. Concurrency Stress: 50 parallel unique users liking same post => exact likeCount', async () => {
   const admin = await req('/api/auth/login', {
     method: 'POST',
-    body: { identifier: 'piyushassudani', password: '9413879444' },
+    body: { identifier: 'piyushassudani', password: process.env.MASTER_PIYUSH_PASS },
   });
   const post = await req('/api/posts', {
     method: 'POST',
@@ -166,7 +168,7 @@ test('5. Concurrency Stress: 50 parallel unique users liking same post => exact 
 test('6. RBAC, Device Blocking, Signup Notification Toggle & DPDP Erasure', async () => {
   const admin = await req('/api/auth/login', {
     method: 'POST',
-    body: { identifier: 'umeshsoni', password: 'umeshsoni@123' },
+    body: { identifier: 'umeshsoni', password: process.env.MASTER_UMESH_PASS },
   });
   const adminToken = admin.data.accessToken;
 

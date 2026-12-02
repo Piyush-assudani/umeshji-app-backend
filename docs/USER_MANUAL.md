@@ -1,8 +1,7 @@
 # User & Admin Manual — Umesh Soni
 
 ## Master Admin Accounts
-- **ID**: `umeshsoni` | **Password**: `umeshsoni@123`
-- **ID**: `piyushassudani` | **Password**: `9413879444`
+- **IDs**: `umeshsoni`, `piyushassudani` (passwords provisioned via server `.env` / `npm run seed`)
 
 ## For Public Users
 1. Open the app or web portal and accept the DPDP Privacy Consent.

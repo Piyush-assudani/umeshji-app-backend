@@ -48,13 +48,14 @@ async function ensureRbacAndAdmins() {
     { key: 'notifyOnSignup' }, { $setOnInsert: { key: 'notifyOnSignup', value: true } }, { upsert: true }
   );
 
-  // Master Admins
+  // Master Admins (seeded only when MASTER_*_PASS env vars are provided)
   const masters = [
-    { username: 'umeshsoni', name: 'Umesh Soni', pass: process.env.MASTER_UMESH_PASS || 'umeshsoni@123' },
-    { username: 'piyushassudani', name: 'Piyush Assudani', pass: process.env.MASTER_PIYUSH_PASS || '9413879444' },
+    { username: 'umeshsoni', name: 'Umesh Soni', pass: process.env.MASTER_UMESH_PASS },
+    { username: 'piyushassudani', name: 'Piyush Assudani', pass: process.env.MASTER_PIYUSH_PASS },
   ];
   const fullPerms = Object.fromEntries(PERMS.map(([k]) => [k, true]));
   for (const m of masters) {
+    if (!m.pass) continue;
     const existing = await User.findOne({ username: m.username }).select('_id');
     if (!existing) {
       await User.create({
