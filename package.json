@@ -1,0 +1,41 @@
+{
+  "name": "umeshsoni-backend",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "NODE_ENV=development node src/server.js",
+    "pm2": "pm2 start ecosystem.config.js --env production",
+    "seed": "node scripts/seed.js",
+    "backup": "node scripts/backup.js",
+    "test": "node --test tests/*.test.js",
+    "load:http": "k6 run loadtest/k6-http.js",
+    "load:ws": "k6 run loadtest/k6-ws.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
+    "bcryptjs": "^2.4.3",
+    "compression": "^1.7.4",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "express-async-errors": "^3.1.1",
+    "express-mongo-sanitize": "^2.2.0",
+    "express-rate-limit": "^7.4.0",
+    "express-validator": "^7.2.0",
+    "file-type": "^16.5.4",
+    "helmet": "^7.1.0",
+    "ioredis": "^5.4.1",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.6.0",
+    "multer": "^1.4.5-lts.1",
+    "rate-limit-redis": "^4.2.0",
+    "sharp": "^0.35.6",
+    "socket.io": "^4.7.5"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^10.0.0"
+  }
+}
