@@ -60,31 +60,42 @@ const CHAT_TYPES = {
 // Types without magic bytes, accepted only by extension and stored as plain download
 const TEXT_EXT = ['txt', 'csv'];
 
-const chatUpload = multer({ storage: tmpStorage, limits: { fileSize: 64 * 1024 * 1024, files: 1 } });
+// WhatsApp-style limit: 100 MB per file
+const CHAT_MAX = 100 * 1024 * 1024;
+const chatUpload = multer({ storage: tmpStorage, limits: { fileSize: CHAT_MAX, files: 1 } });
 
 const cleanName = (n) => String(n || 'file').replace(/[^\w.\- ()ऀ-ॿ]/g, '_').slice(0, 120);
+
+// Extensions a browser could execute if opened inline: always served as plain text downloads.
+const RISKY = ['html', 'htm', 'xhtml', 'svg', 'xml', 'js', 'mjs', 'php', 'shtml'];
 
 async function processChatFile(f) {
   try {
     const real = await FileType.fromFile(f.path);
-    const origExt = path.extname(f.originalname || '').slice(1).toLowerCase();
+    const origExt = path.extname(f.originalname || '').slice(1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10);
     let ext = real?.ext;
-    if (ext === 'cfb') ext = ['doc', 'xls', 'ppt'].includes(origExt) ? origExt : null; // legacy Office
-    let kind = ext && CHAT_TYPES[ext];
-    if (!real && TEXT_EXT.includes(origExt)) { ext = origExt; kind = 'document'; }
-    if (!kind) throw Object.assign(new Error('This file type is not supported'), { status: 400 });
-
+    if (ext === 'cfb') ext = ['doc', 'xls', 'ppt'].includes(origExt) ? origExt : 'doc';
+    const kind = (ext && CHAT_TYPES[ext]) || 'document';
     const id = crypto.randomBytes(16).toString('hex');
-    const base = { name: cleanName(f.originalname), size: f.size, mime: real?.mime || 'text/plain' };
+    const base = { name: cleanName(f.originalname), size: f.size, mime: real?.mime || 'application/octet-stream' };
     if (kind === 'image' && ext !== 'gif' && ext !== 'heic') {
       return { type: 'image', media: { ...base, ...(await saveImage(f.path, id)), mime: 'image/webp' } };
     }
-    await fs.copyFile(f.path, path.join(UP, `${id}.${ext}`));
-    return { type: kind, media: { ...base, url: `${cfg.baseUrl}/uploads/${id}.${ext}` } };
+    if (kind !== 'document') {
+      await fs.copyFile(f.path, path.join(UP, `${id}.${ext}`));
+      return { type: kind, media: { ...base, url: `${cfg.baseUrl}/uploads/${id}.${ext}` } };
+    }
+    // Any other file: kept under its own folder with its real name, always downloaded (never rendered).
+    let name = base.name;
+    if (RISKY.includes(origExt) || !origExt) name = `${name}.txt`;
+    await fs.mkdir(path.join(UP, 'f', id), { recursive: true });
+    await fs.copyFile(f.path, path.join(UP, 'f', id, name));
+    return { type: 'document', media: { ...base, name: base.name, url: `${cfg.baseUrl}/uploads/f/${id}/${encodeURIComponent(name)}` } };
   } finally { await fs.unlink(f.path).catch(() => {}); }
 }
 
 module.exports = upload;
 module.exports.processFiles = processFiles;
 module.exports.chatUpload = chatUpload;
+module.exports.CHAT_MAX = CHAT_MAX;
 module.exports.processChatFile = processChatFile;

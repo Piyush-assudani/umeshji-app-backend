@@ -13,6 +13,7 @@ const msgSchema = new Schema({
     id: { type: Schema.Types.ObjectId },
     name: String, type: { type: String }, text: String,
   },
+  reactions: [{ _id: false, user: { type: Schema.Types.ObjectId, ref: 'User' }, emoji: { type: String, maxlength: 16 } }],
   clientId: { type: String, maxlength: 64 },
   deletedAt: Date,
 }, { timestamps: true });

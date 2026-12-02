@@ -13,8 +13,10 @@ const BlockedDevice = require('../models/BlockedDevice');
 const ErrorLog = require('../models/ErrorLog');
 const Post = require('../models/Post');
 const Story = require('../models/Story');
+const Message = require('../models/Message');
 const cache = require('../services/cache');
 const cfg = require('../config');
+const { notify } = require('../services/notify');
 const { ROLES, GROUP_ROLES } = require('../services/rbac');
 const { requireAuth, requireAdmin, requirePerm, invalidateUser, loadUser, hasPerm } = require('../middleware/auth');
 const { idempotency } = require('../middleware/security');
@@ -105,6 +107,9 @@ router.patch('/users/:id', requirePerm('manage_users'), async (req, res) => {
     }
   }
   await cache.delPrefix('group:info');
+  if (permissions?.group === true) {
+    notify(io, { audience: 'user', user: u.id, type: 'approved', title: 'Welcome to the Community Group 🎉', body: 'Your request was approved. Say namaste to everyone!' });
+  }
   res.json(u.toSafe());
 });
 
@@ -227,6 +232,83 @@ router.get('/stats', requirePerm('manage_users'), async (_req, res) => {
     Post.countDocuments(),
   ]);
   res.json({ users, pendingRequests: pending, visits, openFollowUps: followUps, blockedDevices, members, posts });
+});
+
+// ---- Broadcast: send a notification to everyone / members ----
+router.post('/broadcast', requireAdmin, async (req, res) => {
+  const title = String(req.body.title || '').trim().slice(0, 140);
+  const body = String(req.body.body || '').trim().slice(0, 500);
+  const audience = req.body.audience === 'members' ? 'members' : 'all';
+  if (!title) return res.status(400).json({ error: 'Title is required' });
+  const n = await notify(req.app.get('io'), { audience, type: 'broadcast', title, body });
+  await AuditLog.create({ actor: req.user.id, action: 'broadcast', meta: { audience, title } });
+  const sent = await User.countDocuments(audience === 'all'
+    ? { deletedAt: null, status: 'active' }
+    : { deletedAt: null, status: 'active', $or: [{ 'permissions.group': true }, { role: { $in: GROUP_ROLES } }] });
+  res.status(201).json({ ok: true, id: n?._id, reach: sent });
+});
+
+router.get('/broadcasts', requireAdmin, async (_req, res) => {
+  const Notification = require('../models/Notification');
+  res.json(await Notification.find({ type: 'broadcast' }).sort({ createdAt: -1 }).limit(30).lean());
+});
+
+// ---- Insights: growth + engagement at a glance ----
+router.get('/insights', requireAdmin, async (_req, res) => {
+  let data = await cache.get('insights');
+  if (!data) {
+    const visible = { deletedAt: null, username: { $nin: cfg.hiddenUsernames } };
+    const since = new Date(Date.now() - 13 * 86400000);
+    since.setUTCHours(0, 0, 0, 0);
+    const [users, members, posts, stories, messages, eng, signups, top, cities] = await Promise.all([
+      User.countDocuments(visible),
+      User.countDocuments({ ...visible, $or: [{ 'permissions.group': true }, { role: { $in: GROUP_ROLES } }] }),
+      Post.countDocuments(),
+      Story.countDocuments({ expiresAt: { $gt: new Date() } }),
+      Message.countDocuments({ deletedAt: null, ciphertext: { $exists: false } }),
+      Post.aggregate([{ $group: { _id: null, likes: { $sum: '$likeCount' }, comments: { $sum: { $size: { $ifNull: ['$comments', []] } } } } }]),
+      User.aggregate([
+        { $match: { ...visible, createdAt: { $gte: since } } },
+        { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, n: { $sum: 1 } } },
+      ]),
+      Post.find().sort({ likeCount: -1, createdAt: -1 }).limit(3).select('caption likeCount comments media createdAt').lean(),
+      User.aggregate([
+        { $match: { ...visible, city: { $nin: [null, ''] } } },
+        { $group: { _id: { $toLower: '$city' }, name: { $first: '$city' }, n: { $sum: 1 } } },
+        { $sort: { n: -1 } }, { $limit: 5 },
+      ]),
+    ]);
+    const byDay = Object.fromEntries(signups.map((s) => [s._id, s.n]));
+    const days = [];
+    for (let i = 0; i < 14; i++) {
+      const d = new Date(since.getTime() + i * 86400000);
+      const k = d.toISOString().slice(0, 10);
+      days.push({ day: k, n: byDay[k] || 0 });
+    }
+    data = {
+      users, members, posts, stories, messages,
+      likes: eng[0]?.likes || 0, comments: eng[0]?.comments || 0,
+      signups: days,
+      topPosts: top.map((p) => ({ _id: p._id, caption: (p.caption || '').slice(0, 120), likes: p.likeCount, comments: (p.comments || []).length, thumb: p.media?.[0]?.thumb || p.media?.[0]?.url, createdAt: p.createdAt })),
+      cities: cities.map((c) => ({ name: c.name, n: c.n })),
+    };
+    await cache.set('insights', data, 60);
+  }
+  res.json(data);
+});
+
+// ---- Export members as CSV (opens in Excel / Google Sheets) ----
+router.get('/users/export', requireAdmin, async (_req, res) => {
+  const rows = await User.find({ deletedAt: null, username: { $nin: cfg.hiddenUsernames } })
+    .sort({ createdAt: -1 }).select('name username phone email city role status permissions createdAt').lean();
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [['Name', 'Username', 'Mobile', 'Email', 'City', 'Role', 'Status', 'Group member', 'Joined'].join(',')];
+  for (const u of rows) {
+    lines.push([u.name, u.username, u.phone, u.email, u.city, u.role, u.status,
+      u.permissions?.group || GROUP_ROLES.includes(u.role) ? 'Yes' : 'No', u.createdAt?.toISOString().slice(0, 10)].map(esc).join(','));
+  }
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.send('\ufeff' + lines.join('\n'));
 });
 
 module.exports = router;

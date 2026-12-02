@@ -5,6 +5,8 @@ const Message = require('../models/Message');
 const cfg = require('../config');
 const bcrypt = require('bcryptjs');
 const cache = require('../services/cache');
+const Notification = require('../models/Notification');
+const { notify } = require('../services/notify');
 const upload = require('../middleware/upload');
 const { uploadLimiter, authLimiter } = require('../middleware/security');
 const { requireAuth, invalidateUser } = require('../middleware/auth');
@@ -77,6 +79,27 @@ router.put('/me/password', requireAuth, authLimiter, async (req, res) => {
 router.post('/me/request-access', requireAuth, async (req, res) => {
   await User.updateOne({ _id: req.user.id }, { accessRequested: true });
   req.app.get('io')?.to('admin').emit('access:requested', { userId: req.user.id, name: req.user.name });
+  notify(req.app.get('io'), { audience: 'admins', type: 'request', title: req.user.name, body: 'Wants to join the community group', data: { userId: req.user.id } });
+  res.json({ ok: true });
+});
+
+// Notification center: everything addressed to me or to an audience I belong to
+router.get('/notifications', requireAuth, async (req, res) => {
+  const { hasPerm } = require('../middleware/auth');
+  const aud = ['all'];
+  if (hasPerm(req.user, 'group') || hasPerm(req.user, 'create_post')) aud.push('members');
+  if (req.user.role === 'admin') aud.push('admins');
+  const me = await User.findById(req.user.id).select('notifSeenAt createdAt').lean();
+  const q = { $or: [{ audience: { $in: aud } }, { audience: 'user', user: req.user.id }], createdAt: { $gte: me.createdAt } };
+  const [items, unread] = await Promise.all([
+    Notification.find(q).sort({ createdAt: -1 }).limit(60).lean(),
+    Notification.countDocuments({ ...q, createdAt: { $gt: me.notifSeenAt > me.createdAt ? me.notifSeenAt : me.createdAt } }),
+  ]);
+  res.json({ items, unread, seenAt: me.notifSeenAt });
+});
+
+router.post('/notifications/seen', requireAuth, async (req, res) => {
+  await User.updateOne({ _id: req.user.id }, { notifSeenAt: new Date() });
   res.json({ ok: true });
 });
 

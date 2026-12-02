@@ -7,6 +7,7 @@ const Message = require('../models/Message');
 const User = require('../models/User');
 const DeletionRequest = require('../models/DeletionRequest');
 const cache = require('../services/cache');
+const { notify } = require('../services/notify');
 const { requireAuth, requireAdmin, requirePerm, invalidateUser } = require('../middleware/auth');
 const { authLimiter } = require('../middleware/security');
 
@@ -17,6 +18,7 @@ router.post('/reports', requireAuth,
     const { targetType, targetId, postId, reason, details } = req.body;
     await Report.create({ reporter: req.user.id, targetType, targetId, postId, reason, details: String(details || '').slice(0, 500) });
     req.app.get('io')?.to('admin').emit('report:new', { targetType });
+    notify(req.app.get('io'), { audience: 'admins', type: 'report', title: `New report: ${targetType}`, body: `Reason: ${reason || 'other'} · by ${req.user.name}` });
     res.status(201).json({ ok: true });
   });
 

@@ -266,3 +266,27 @@ test('7. Signup form, members-only visibility, hidden accounts and group chat', 
   const pw = await req('/api/me/password', { method: 'PUT', token: user, body: { current: 'wrong', next: 'NewPassword@1' } });
   assert.equal(pw.status, 400);
 });
+
+test('8. Notifications: post + broadcast reach users, seen resets unread; admin clears group', async () => {
+  const admin = (await req('/api/auth/login', { method: 'POST', body: { identifier: 'umeshsoni', password: process.env.MASTER_UMESH_PASS } })).data.accessToken;
+  const reg = await req('/api/auth/register', { method: 'POST', body: { name: 'Notif User', username: 'notif_u', phone: '9876500009', password: 'Password@123', consent: 'true' } });
+  const user = reg.data.accessToken;
+  await req('/api/posts', { method: 'POST', token: admin, body: { caption: 'Public news for everyone' } });
+  await req('/api/posts', { method: 'POST', token: admin, body: { caption: 'Members secret', visibility: 'members' } });
+  const b = await req('/api/admin/broadcast', { method: 'POST', token: admin, body: { title: 'Rally tomorrow', body: '10 AM at Ajmer' } });
+  assert.equal(b.status, 201);
+  const n = await req('/api/notifications', { token: user });
+  assert.equal(n.status, 200);
+  assert.ok(n.data.items.some((x) => x.type === 'broadcast'));
+  assert.ok(n.data.items.some((x) => x.body === 'Public news for everyone'));
+  assert.ok(!n.data.items.some((x) => x.body === 'Members secret'));
+  assert.ok(n.data.unread >= 2);
+  await req('/api/notifications/seen', { method: 'POST', token: user });
+  assert.equal((await req('/api/notifications', { token: user })).data.unread, 0);
+  // Admin sees signup notification
+  const an = await req('/api/notifications', { token: admin });
+  assert.ok(an.data.items.some((x) => x.type === 'signup'));
+  // Non-admin cannot broadcast or clear the group
+  assert.equal((await req('/api/admin/broadcast', { method: 'POST', token: user, body: { title: 'x' } })).status, 403);
+  assert.equal((await req('/api/chat/group', { method: 'DELETE', token: admin })).status, 200);
+});

@@ -16,6 +16,8 @@ process.on('uncaughtException', (err) => {
 (async () => {
   await connectDb();
   await ensureRbacAndAdmins();
+  // Local/dev convenience: SEED_DEMO=1 adds the demo content on boot
+  if (process.env.SEED_DEMO === '1') await require('../scripts/demo-content').add();
   const server = http.createServer(app);
   app.set('io', attachSocket(server));
   server.keepAliveTimeout = 65000;

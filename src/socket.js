@@ -4,6 +4,8 @@ const { createRedis } = require('./config/redis');
 const mongoose = require('mongoose');
 const cfg = require('./config');
 const Message = require('./models/Message');
+const AppSettings = require('./models/AppSettings');
+const cache = require('./services/cache');
 const { verifyAccess } = require('./utils/tokens');
 const { loadUser, hasPerm } = require('./middleware/auth');
 
@@ -41,6 +43,7 @@ module.exports = function attach(server) {
   io.on('connection', async (socket) => {
     const u = socket.user;
     socket.join(`user:${u.id}`);
+    socket.join('users');
     if (u.role === 'admin') socket.join('admin');
     if (hasPerm(u, 'group')) socket.join('group');
 
@@ -51,6 +54,14 @@ module.exports = function attach(server) {
         if (!allow(socket)) return ack?.({ error: 'rate_limited' });
         const me = await fresh();
         if (!me || !hasPerm(me, 'group')) return ack?.({ error: 'locked' });
+        if (me.role !== 'admin') {
+          let only = await cache.get('group:adminsOnly');
+          if (only === null) {
+            only = (await AppSettings.findOne({ key: 'groupAdminsOnly' }).lean())?.value === true;
+            await cache.set('group:adminsOnly', only, 15);
+          }
+          if (only) return ack?.({ error: 'admins_only' });
+        }
         const type = TYPES.includes(p.type) ? p.type : 'text';
         const text = str(p.text, 4000)?.trim();
         let media;
@@ -75,6 +86,24 @@ module.exports = function attach(server) {
         delete out.isGroup; delete out.__v;
         io.to('group').emit('group:new', out);
         ack?.({ ok: true, id: m.id });
+      } catch (_) { ack?.({ error: 'server' }); }
+    });
+
+    // WhatsApp-style reaction: one emoji per user per message; same emoji again removes it
+    socket.on('group:react', async ({ id, emoji } = {}, ack) => {
+      try {
+        if (!allow(socket)) return ack?.({ error: 'rate_limited' });
+        const me = await fresh();
+        if (!me || !hasPerm(me, 'group')) return ack?.({ error: 'locked' });
+        if (!mongoose.Types.ObjectId.isValid(id) || typeof emoji !== 'string' || !emoji || emoji.length > 16) return ack?.({ error: 'bad_payload' });
+        const m = await Message.findOne({ _id: id, deletedAt: null }).select('reactions');
+        if (!m) return ack?.({ error: 'not_found' });
+        const mine = m.reactions.find((r) => String(r.user) === me.id);
+        m.reactions = m.reactions.filter((r) => String(r.user) !== me.id);
+        if (!mine || mine.emoji !== emoji) m.reactions.push({ user: me.id, emoji });
+        await m.save();
+        io.to('group').emit('group:reaction', { id, reactions: m.reactions });
+        ack?.({ ok: true });
       } catch (_) { ack?.({ error: 'server' }); }
     });
 

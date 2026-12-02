@@ -4,6 +4,7 @@ const { body, validationResult } = require('express-validator');
 const User = require('../models/User');
 const AppSettings = require('../models/AppSettings');
 const cfg = require('../config');
+const { notify } = require('../services/notify');
 const { issue, verifyRefresh } = require('../utils/tokens');
 const { authLimiter } = require('../middleware/security');
 const { requireAuth } = require('../middleware/auth');
@@ -63,6 +64,7 @@ router.post('/register', authLimiter,
         id: user.id, name: user.name, username: user.username, email: user.email, createdAt: user.createdAt,
       });
     }
+    notify(req.app.get('io'), { audience: 'admins', type: 'signup', title: user.name, body: [user.username && `@${user.username}`, user.city].filter(Boolean).join(' · '), data: { userId: user.id } });
     await respond(res, user, 201);
   });
 

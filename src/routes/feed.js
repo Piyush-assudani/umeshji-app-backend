@@ -6,6 +6,7 @@ const User = require('../models/User');
 const cache = require('../services/cache');
 const upload = require('../middleware/upload');
 const cfg = require('../config');
+const { notify } = require('../services/notify');
 const { requireAuth, requireAdmin, requirePerm, hasPerm } = require('../middleware/auth');
 const { uploadLimiter, interactionLimiter, idempotency } = require('../middleware/security');
 
@@ -109,6 +110,11 @@ router.post('/posts', requireAuth, requirePerm('create_post'), uploadLimiter, id
   const post = await Post.create({ author: req.user.id, caption, media, visibility: vis(req.body.visibility) });
   await cache.delPrefix('feed:');
   req.app.get('io')?.emit('feed:new', { id: post.id });
+  notify(req.app.get('io'), {
+    audience: post.visibility === 'members' ? 'members' : 'all', type: 'post',
+    title: `${req.user.name}`, body: caption || (media[0]?.type === 'video' ? '🎥 New video' : '📷 New photo'),
+    data: { postId: post.id, thumb: media[0]?.thumb || media[0]?.url },
+  });
   res.status(201).json(post);
 });
 
@@ -125,6 +131,7 @@ router.post('/stories', requireAuth, requirePerm('create_story'), uploadLimiter,
   const s = await Story.create({ author: req.user.id, caption, media: (await mediaOf([req.file]))[0], visibility: vis(req.body.visibility) });
   await cache.delPrefix('stories');
   req.app.get('io')?.emit('story:new', { id: s.id });
+  notify(req.app.get('io'), { audience: s.visibility === 'members' ? 'members' : 'all', type: 'story', title: req.user.name, body: caption || '✨ New story', data: { storyId: s.id, thumb: s.media?.thumb || s.media?.url } });
   res.status(201).json(s);
 });
 

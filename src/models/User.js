@@ -38,6 +38,7 @@ const userSchema = new Schema({
   },
   refreshHash: { type: String, select: false },
   fcmToken: String,
+  notifSeenAt: { type: Date, default: () => new Date(0) },
   deletedAt: { type: Date, index: true },
 }, { timestamps: true });
 
